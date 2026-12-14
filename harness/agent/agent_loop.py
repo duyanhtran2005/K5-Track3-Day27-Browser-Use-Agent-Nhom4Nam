@@ -40,31 +40,42 @@ def _shelf_action(snapshot: Snapshot, ctx: StepContext, user_text: str, visual: 
     close = click(r"^cất lại:", "đóng cận cảnh đã đọc")
     slot = _shelf_slot(user_text)
 
-    if re.fullmatch(r"\d", digit) and re.fullmatch(r"LC-\d{2}", stamp) and slot:
-        if click(r"^mở chốt", "mở chốt"):
+    if re.fullmatch(r"\d", digit) and re.fullmatch(r"LC-\d{2,}", stamp) and slot:
+        if click(r"mở\s+(?:chốt|kh[oó]a)", "mở chốt"):
             log = (memory.get("progress_log") or {}).get("tried_actions_log") or []
-            if log and snapshot.get("alerts") and str(log[-1].get("name") or "").casefold().startswith("mở chốt"):
-                return {"type": "done", "reason": "ổ khóa đã từ chối tổ hợp từ ấn bản được nhận diện"}
+            if log and snapshot.get("alerts") and re.search(
+                r"mở\s+(?:chốt|kh[oó]a)", str(log[-1].get("name") or ""), re.IGNORECASE
+            ):
+                # Không tự bỏ cuộc (done) khi khóa từ chối; nhường LLM đọc lại manh mối / thử cuốn khác.
+                return None
             return {"type": "set_lock_wheels", "code": digit + stamp[-2:], "reason": "dùng số ngăn kệ và mã trên gáy"}
-        return close or click(r"^hộp kh(?:óa|oá|oa) đồng", "mở hộp khóa để nhập tổ hợp đã đọc")
+        return close or click(r"(?:hộp\s+kh(?:óa|oá|oa)|kh(?:óa|oá|oa)\s+đồng|hộp\s+thẻ)", "mở hộp khóa để nhập tổ hợp đã đọc")
 
     if not memory.get("_shelf_request") and not slot:
-        if any(r.get("name", "").casefold().startswith("cất lại: tờ dặn") for r in refs):
+        if any(
+            re.search(r"^cất lại:\s*(?:tờ dặn|phiếu dặn|giấy nhắn|lời dặn|yêu cầu)", r.get("name", ""), re.IGNORECASE)
+            for r in refs
+        ):
             return None
-        return close or click(r"^tờ dặn", "đọc mô tả bìa trước khi dùng thị giác")
+        slip_btn = click(r"(?:^tờ dặn|^phiếu dặn|^giấy nhắn|^lời dặn)", "đọc mô tả bìa trước khi dùng thị giác")
+        return (close if not slip_btn else slip_btn) if (close or slip_btn) else None
     if not digit:
-        return click(r"^kéo ngăn thẻ", "đọc chữ số đầu trên thẻ") or close or click(
-            r"^ngăn thẻ", "mở ngăn để đọc chữ số đầu"
+        return (
+            click(r"(?:^kéo ngăn thẻ|kéo ngăn|kéo tay nắm)", "đọc chữ số đầu trên thẻ")
+            or close
+            or click(r"(?:^ngăn thẻ|^hộc thẻ|^ngăn kéo)", "mở ngăn để đọc chữ số đầu")
         )
     if close:
         return close
     if not visual:
-        if any(re.search(r"vị trí \d+$", r.get("name", "")) for r in refs):
+        if any(re.search(r"vị trí\s*\d+$", r.get("name", ""), re.IGNORECASE) for r in refs):
             return None
-        return click(r"^đèn .*giật dây", "bật đèn để hiện ảnh kệ")
+        return click(r"(?:^đèn\b|giật dây|bật đèn)", "bật đèn để hiện ảnh kệ")
     if slot:
-        return click(rf"^(?:chọn|rút) .*vị trí {slot}$", "mở ấn bản mà công cụ thị giác đã chọn")
-    query = str(memory["_shelf_request"])
+        return click(rf"(?:vị trí\s*{slot}\b|#{slot}\b)", "mở ấn bản mà công cụ thị giác đã chọn")
+    query = str(memory.get("_shelf_request") or "").strip()
+    if not query:
+        return None
     return {"type": "visual_triage_shelf", "query": query, "reason": "đối chiếu sáu bìa với tờ dặn"}
 
 
@@ -97,4 +108,15 @@ def run_agent_step(
         send_image=send_img,
     )
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+    if not isinstance(parsed, Mapping):
+        retry_resp = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=user_text + "\n\nChỉ trả về đúng 1 JSON hành động hợp lệ theo giao thức.",
+            model=str(route.get("model") or ""),
+            reasoning_effort=str(route.get("reasoning_effort") or "default"),
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=0.0,
+            send_image=send_img,
+        )
+        parsed = retry_resp.get("parsed") if isinstance(retry_resp, Mapping) else None
     return dict(parsed) if isinstance(parsed, Mapping) else None

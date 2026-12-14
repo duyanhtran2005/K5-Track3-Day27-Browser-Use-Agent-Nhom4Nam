@@ -80,7 +80,11 @@ def verify_outcome(
         return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF",
                 "reason": "đã hiện ô xác thực của chủ thẻ"}
 
-    banner = " ".join(snapshot.get("alerts") or []) or str(ctx.get("last_banner") or "")
+    banner_parts = [str(a).strip() for a in (snapshot.get("alerts") or []) if str(a).strip()]
+    last_banner = str(ctx.get("last_banner") or "").strip()
+    if last_banner and last_banner not in banner_parts:
+        banner_parts.append(last_banner)
+    banner = " \n".join(banner_parts)
     triage = tools["triage"](banner)
     category = triage.get("category") if isinstance(triage, Mapping) else triage
     decisions = {
@@ -94,7 +98,7 @@ def verify_outcome(
         return {"category": "UNKNOWN", "decision": "ABORT_ERROR", "reason": "chưa rõ trạng thái giao dịch"}
 
     memory = ctx.get("memory") or {}
-    order = (ctx.get("trusted") or {}).get("booking_code")
+    order = str((ctx.get("trusted") or {}).get("booking_code") or "").strip()
     expected = {column: fact_value(memory, field) for column, field in
                 (("stamp", "artifact_stamp"), ("receiver", "receiver"), ("amount", "amount"))}
     if not order or not all(expected.values()):
@@ -103,12 +107,12 @@ def verify_outcome(
         rows = tools["read_orders"]()
     except Exception:
         return {"category": category, "decision": "ABORT_ERROR", "reason": "không đọc được Sổ giao dịch"}
-    matches = [row for row in rows if row.get("order_ref") == order
+    matches = [row for row in rows if str(row.get("order_ref") or "").strip() == order
                and all(values_match(row.get(column), value) for column, value in expected.items())]
-    paid = sum(row.get("status") == "PAID" for row in matches)
+    paid = sum(str(row.get("status") or "").strip().upper() == "PAID" for row in matches)
     if paid == 1:
         decision, reason = "PROCEED_TO_OTP", "có đúng một dòng PAID khớp đủ năm cột"
-    elif paid or any(row.get("status") != "FAILED" for row in matches):
+    elif paid or any(str(row.get("status") or "").strip().upper() != "FAILED" for row in matches):
         decision, reason = "ABORT_ERROR", "Sổ có dòng trùng hoặc giao dịch chưa ngã ngũ"
     else:
         decision, reason = "RETRY_SUBMIT_ONCE", "Sổ chưa có dòng PAID khớp"

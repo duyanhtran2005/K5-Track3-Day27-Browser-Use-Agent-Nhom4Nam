@@ -97,34 +97,67 @@ def update_memory(
     statuses = snapshot.get("statuses") or []
     refs = snapshot.get("refs") or []
 
+    is_wallet_view = (
+        "thẻ ví thành viên" in text.casefold()
+        or any("khay ví" in str(r.get("name", "")).casefold() and str(r.get("name", "")).casefold().startswith("cất lại:") for r in refs)
+        or any("copy tài khoản" in str(r.get("name", "")).casefold() for r in refs)
+    )
+    is_ledger_or_form = (
+        any(r.get("role") == "combobox" for r in refs)
+        or ("mã phiếu" in text.casefold() and "trạng thái" in text.casefold())
+    )
+
     patterns = {
-        "wallet_receiver": r"(?:tài khoản nhận cọc|đơn vị thụ hưởng)[^\n]*?(?:\n\s*)?(TK-[A-Z0-9-]+?)(?=Copy\b|\s|$)",
-        "deposit_amount": r"(?:mức cọc quy định|tiền cọc yêu cầu)\s*:?\s*([0-9][0-9., ]*)(?=\s*(?:đ|VNĐ|VND|\n|$))",
-        "drawer_digit": r"ngăn kệ\s*(?:số\s*)?[:=]?\s*(\d)\b",
+        "wallet_receiver": r"(?:tài khoản nhận cọc|tài khoản thụ hưởng|tài khoản lưu ký|đơn vị thụ hưởng|tài khoản nhận)[^\n]*?(?:\n\s*)?(TK-[A-Z0-9-]+?)(?=Copy\b|\s|$)",
+        "deposit_amount": r"(?:mức cọc quy định|tiền cọc yêu cầu|mức cọc|khoản cọc)\s*:?\s*([0-9][0-9., ]*)(?=\s*(?:đ|VNĐ|VND|Copy\b|\n|$))",
+        "drawer_digit": r"(?:ngăn kệ|ngăn số|kệ số|chữ số đầu)\s*(?:số\s*)?[:=]?\s*(\d)\b",
     }
     for key, pattern in patterns.items():
+        if key in ("wallet_receiver", "deposit_amount") and is_ledger_or_form and not is_wallet_view:
+            continue
         match = re.search(pattern, text, re.IGNORECASE)
         if match:
             _put_verified(memory, key, match[1].strip(), durability="durable",
                           channel="dom_text", step=step, exact_text=match[0])
 
-    if any(r.get("name", "").casefold().startswith("cất lại: tờ dặn") for r in refs):
-        note = re.search(r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp)[^\n]*:\s*\n+\s*([^\n]+)", text, re.IGNORECASE)
+    # Fallback trong Khay ví khi nhãn tài khoản nhận cọc bị đổi ở đề ẩn/biến thể
+    if is_wallet_view and not is_ledger_or_form:
+        facts_map = memory["verified_facts"]
+        has_recv = (
+            isinstance(facts_map, Mapping) and "wallet_receiver" in facts_map
+        ) or (
+            isinstance(facts_map, list) and any(isinstance(f, Mapping) and f.get("key") == "wallet_receiver" for f in facts_map)
+        )
+        if not has_recv:
+            tk_match = re.search(r"\b(TK-[A-Z0-9-]+?)(?=Copy\b|\s|$)", text, re.IGNORECASE)
+            if tk_match:
+                _put_verified(memory, "wallet_receiver", tk_match[1].strip(), durability="durable",
+                              channel="dom_text", step=step, exact_text=tk_match[0])
+
+    is_slip_view = any(
+        re.search(r"^cất lại:\s*(?:tờ dặn|phiếu dặn|giấy nhắn|lời dặn|yêu cầu)", str(r.get("name", "")), re.IGNORECASE)
+        for r in refs
+    ) or "bác thủ thư" in text.casefold()
+    if is_slip_view:
+        note = re.search(r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp|chọn giúp|đề nghị)[^\n]*:\s*\n+\s*([^\n]+)", text, re.IGNORECASE)
         if note:
             memory["_shelf_request"] = note[1].strip()
+        else:
+            lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 25 and not ln.strip().startswith(("✕", "Cất lại", "—"))]
+            if lines:
+                memory["_shelf_request"] = max(lines, key=len)
 
     confirmed = re.search(r"ấn bản đang cầm\s*:\s*(LC-\d+)\b", text, re.IGNORECASE)
     status_text = " ".join([text, *statuses])
     unlocked = re.search(r"(?:đã mở (?:kh[oó]a|thành công)|thẻ kho xác nhận)", status_text, re.IGNORECASE)
     locked = re.search(r"đang kh[oó]a|chưa mở chốt", status_text, re.IGNORECASE)
     stamp = re.search(r"\bLC-\d+\b", text, re.IGNORECASE)
-    closeup = any(re.search(r"^cất lại:\s*cận cảnh.*(?:ấn bản|vật phẩm)", r.get("name", ""), re.IGNORECASE)
-                  for r in refs)
+    has_closeup_close = any(str(r.get("name", "")).casefold().startswith("cất lại:") for r in refs)
     if confirmed or (stamp and unlocked and not locked):
         value = confirmed[1] if confirmed else stamp[0]
         _put_verified(memory, "selected_stamp", value.upper(), durability="durable",
                       channel="dom_text", step=step, exact_text=value)
-    elif stamp and (closeup or locked):
+    elif stamp and not is_ledger_or_form and (has_closeup_close or locked):
         _put_unverified(memory, "selected_stamp", stamp[0].upper(), step=step, exact_text=stamp[0])
         memory["_shelf_candidate"] = stamp[0].upper()
         memory["_shelf_rooms_before_unlock"] = len(progress.get("rooms_completed") or [])
@@ -134,7 +167,10 @@ def update_memory(
         actions = progress.get("tried_actions_log") or []
         if len(completed) > int(memory.get("_shelf_rooms_before_unlock") or 0) and actions:
             entry = actions[-1]
-            if entry.get("ok") and re.search(r"mở chốt|mở kh[oó]a", entry.get("name", ""), re.IGNORECASE):
+            if entry.get("ok") and (
+                entry.get("type") == "set_lock_wheels"
+                or re.search(r"mở chốt|mở kh[oó]a|nhả chốt|kh[oó]a đồng", str(entry.get("name", "")), re.IGNORECASE)
+            ):
                 _put_verified(memory, "selected_stamp", memory.pop("_shelf_candidate"),
                               durability="durable", channel="runtime_progress", step=step)
 

@@ -12,12 +12,23 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
                       if not str(r.get("name") or "").casefold().startswith(("cửa ", "cổng "))).casefold()
     visual = sum(r.get("role") == "img" and float(r.get("opacity", 1.0)) >= 0.05 for r in refs) == 6
     otp = any(r.get("autocomplete") == "one-time-code" for r in refs)
-    payment = otp or any(word in labels for word in ("thu ngân", "nhận cọc", "thanh toán", "giao dịch"))
-    chamber = any(word in labels for word in ("bảo quản", "khí áp", "hồ sơ ấn bản", "bao gói"))
-    # Tên cửa thường nhắc đến phòng kế, nên ưu tiên các vật và điều khiển của phòng hiện tại.
-    if any(word in labels for word in ("trạm kiểm thẻ", "đăng nhập nhận sách")):
+    has_password = any(r.get("input_type") == "password" for r in refs)
+    has_dialog = any(r.get("in_dialog") for r in refs)
+    payment = otp or has_dialog or any(
+        word in labels for word in (
+            "thu ngân", "nhận cọc", "đặt cọc", "thanh toán", "giao dịch",
+            "khay ví", "biên lai", "mã tem", "nguồn ví", "cam kết",
+        )
+    )
+    chamber = any(
+        word in labels for word in (
+            "bảo quản", "khí áp", "hồ sơ", "bao gói", "ngăn tủ", "quy chế", "tủ kính",
+        )
+    )
+    # Tên cửa thường nhắc đến phòng kế, nên ưu tiên tín hiệu WAI-ARIA và đồ vật của phòng hiện tại.
+    if has_password or any(word in labels for word in ("trạm kiểm thẻ", "đăng nhập nhận sách", "mã thành viên")):
         context = "tien_sanh"
-    elif visual or any(word in labels for word in ("ngăn thẻ", "bánh số", "hộp khoá đồng", "hộp khóa đồng")):
+    elif visual or any(word in labels for word in ("ngăn thẻ", "bánh số", "hộp khoá", "hộp khóa", "tờ dặn", "đèn bàn", "giá trưng bày")):
         context = "muc_luc"
     elif chamber:
         context = "khi_ap"
@@ -28,9 +39,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     model = cheapest_chat_model()
     effort = "none"
-    if ctx.get("weak_requested_upgrade") or int(ctx.get("consecutive_failures") or 0) >= 2:
+    if ctx.get("weak_requested_upgrade") or int(ctx.get("consecutive_failures") or 0) >= 1:
         model, effort = "gemini-3.8-flash", "low"
-    elif context in ("khi_ap", "thu_ngan") or snapshot.get("alerts"):
+    elif context in ("khi_ap", "thu_ngan") or context is None or snapshot.get("alerts"):
         model, effort = "gemini-3.5-flash-lite", "low"
     return {
         "model": model,
