@@ -20,12 +20,31 @@ def _minify_json_block(text: str, tag: str) -> str:
         return text
     if tag == "unverified_hypotheses" and not obj:
         return re.sub(pattern + r"\s*", "", text, count=1, flags=re.DOTALL)
-    if tag == "progress_log" and isinstance(obj, dict):
-        compact_log = {
-            "rooms_completed": obj.get("rooms_completed") or [],
-            "page_events": obj.get("page_events") or {},
-            "recent_actions": (obj.get("tried_actions_log") or [])[-3:],
+    if tag == "route_and_tools" and isinstance(obj, dict) and not obj.get("vision_shelf_result"):
+        return re.sub(pattern + r"\s*", "", text, count=1, flags=re.DOTALL)
+    if tag == "verified_facts":
+        entries = obj.values() if isinstance(obj, dict) else (obj if isinstance(obj, list) else [])
+        slim = {
+            str(e.get("key", "")): e.get("value")
+            for e in entries
+            if isinstance(e, dict) and e.get("status") in ("verified_active", "verified") and e.get("key")
         }
+        if not slim:
+            return re.sub(pattern + r"\s*", "", text, count=1, flags=re.DOTALL)
+        compact = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
+    elif tag == "progress_log" and isinstance(obj, dict):
+        compact_log: dict[str, Any] = {
+            "rooms_completed": obj.get("rooms_completed") or [],
+        }
+        ev = {k: v for k, v in (obj.get("page_events") or {}).items() if v}
+        if ev:
+            compact_log["page_events"] = ev
+        recent = (obj.get("tried_actions_log") or [])[-2:]
+        if recent:
+            compact_log["recent"] = [
+                {"name": a.get("name"), "ok": a.get("ok"), "err": a.get("error_code")}
+                for a in recent if isinstance(a, dict)
+            ]
         compact = json.dumps(compact_log, ensure_ascii=False, separators=(",", ":"))
     else:
         compact = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
@@ -45,6 +64,16 @@ def _minify_interactive_refs(text: str) -> str:
         obj = json.loads(raw)
     except ValueError:
         return text
+    if isinstance(obj, list):
+        filtered = [
+            r for r in obj
+            if not (
+                isinstance(r, dict)
+                and r.get("role") == "button"
+                and re.search(r"^(?:cửa|cổng)\b.*(?:đang kho[áa]|kho[áa] từ)", str(r.get("name") or ""), re.IGNORECASE)
+            )
+        ]
+        obj = filtered or obj
     compact = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
     return text[:idx + len(marker)] + compact + text[end:]
 
@@ -58,9 +87,9 @@ def _trim_room_history(text: str) -> str:
     if end < 0:
         return text
     lines = [ln for ln in text[idx + len(marker):end].splitlines() if ln.strip()]
-    if len(lines) <= 5:
+    if len(lines) <= 4:
         return text
-    return text[:idx + len(marker)] + "\n".join(lines[-5:]) + text[end:]
+    return text[:idx + len(marker)] + "\n".join(lines[-4:]) + text[end:]
 
 
 def compress_context(
@@ -69,10 +98,18 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Nén JSON và cắt bớt lịch sử thao tác cũ nhưng giữ nguyên bằng chứng & ref hiện tại."""
+    """Nén JSON, loại bỏ ref cửa khóa & lịch sử cũ; giữ đủ bằng chứng và ref hiện tại."""
     out = default_prompt.strip()
-    for tag in ("delegation", "progress_log", "verified_facts", "unverified_hypotheses", "route_and_tools"):
-        out = _minify_json_block(out, tag)
+    context_id = route.get("context_id")
+    has_combo = any(r.get("role") == "combobox" for r in (snapshot.get("refs") or []))
+    if context_id == "khi_ap" and has_combo and not snapshot.get("alerts"):
+        # Khi đã mở Trạm điều khiển Khí Áp, Hồ sơ & Quy chế đã nằm trong <room_context>; bỏ khối không cần thiết.
+        for drop_tag in ("delegation", "progress_log", "verified_facts", "unverified_hypotheses", "route_and_tools"):
+            out = re.sub(rf"<{drop_tag}>.*?</{drop_tag}>\s*", "", out, count=1, flags=re.DOTALL)
+        out = re.sub(r"visible_text:\n.*?(?=\ninteractive_refs:\n)", "", out, count=1, flags=re.DOTALL)
+    else:
+        for tag in ("delegation", "progress_log", "verified_facts", "unverified_hypotheses", "route_and_tools"):
+            out = _minify_json_block(out, tag)
     out = _minify_interactive_refs(out)
     out = _trim_room_history(out)
     out = re.sub(r"\n{3,}", "\n\n", out)

@@ -44,13 +44,15 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         model, effort = "gemini-3.8-flash", "low"
     elif failures >= 1 or context is None or snapshot.get("alerts"):
         model, effort = "gemini-3.5-flash-lite", "low"
+    elif context == "khi_ap":
+        model, effort = "gemini-3.1-flash-lite", "none"
     return {
         "model": model,
         "reasoning_effort": effort,
         "max_output_tokens": 768 if effort != "none" else 256,
         "temperature": 0.1,
         "use_visual_decision": visual,
-        "send_image": False,  # Công cụ đọc kệ nhận ảnh vật phẩm từ runtime.
+        "send_image": bool(context == "muc_luc" and snapshot.get("alerts") and not visual),
         "context_id": context,
         "subgoal": context or "nhận diện điều khiển của phòng",
         "reason": "đọc ảnh kệ" if visual else "chọn theo điều khiển và lỗi hiện tại",

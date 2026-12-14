@@ -175,10 +175,24 @@ def update_memory(
                 _put_verified(memory, "selected_stamp", memory.pop("_shelf_candidate"),
                               durability="durable", channel="runtime_progress", step=step)
 
-    if any(re.search(r"^cất lại:.*hồ sơ", str(r.get("name", "")), re.IGNORECASE) for r in refs):
+    low_text = text.casefold()
+    in_dossier = any(re.search(r"^cất lại:.*hồ sơ", str(r.get("name", "")), re.IGNORECASE) for r in refs)
+    in_rules = any(re.search(r"^cất lại:.*quy chế", str(r.get("name", "")), re.IGNORECASE) for r in refs)
+    if in_dossier or (
+        has_closeup_close and not in_rules and "hồ sơ ấn bản nhận" in low_text
+    ):
         memory["_m2_dossier_seen"] = True
-    if any(re.search(r"^cất lại:.*quy chế", str(r.get("name", "")), re.IGNORECASE) for r in refs):
+        memory["_m2_dossier_text"] = text
+    if in_rules or (
+        has_closeup_close and not in_dossier and ("quy chế bảo quản —" in low_text or "khóa cảm biến của tủ khí áp" in low_text)
+    ):
         memory["_m2_rules_seen"] = True
+        memory["_m2_rules_text"] = text
+
+    if alerts:
+        memory.pop("_m2_confirmed", None)
+        memory.pop("_m2_planned_cabinet", None)
+        memory["_m2_force_llm"] = True
 
     if events["alert_appeared"] or events["form_rebuilt"] or (
         alerts and any(r.get("aria_invalid") for r in refs)

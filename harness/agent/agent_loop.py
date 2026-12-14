@@ -90,20 +90,128 @@ def _lobby_action(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None
     return None
 
 
-def _chamber_action(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None:
+def _match_m2_rule_dynamic(dossier: str, rules: str, pkg_options: list[str]) -> tuple[str, str] | None:
+    """Khớp quy chế ngưỡng số đơn giản không ngoại lệ (không viết cứng mốc năm); lệch mẫu trả None."""
+    if not dossier or not rules or not pkg_options:
+        return None
+    low_rules = rules.casefold()
+    if any(w in low_rules for w in ("ngoại trừ", "trừ khi", "nhưng nếu", "tuy nhiên", "đặc biệt")):
+        return None
+    ym = re.search(r"năm\s+xuất\s+bản\s*:?\s*(\d{4})\b", dossier, re.IGNORECASE)
+    if not ym:
+        return None
+    year = int(ym.group(1))
+    lines = [ln.strip() for ln in rules.splitlines() if ln.strip()]
+    lt_line = next((ln for ln in lines if re.search(r"trước\s+năm\s+(\d{4})", ln, re.IGNORECASE)), None)
+    ge_line = next((ln for ln in lines if re.search(r"từ\s+năm\s+(\d{4})\s+trở\s+đi", ln, re.IGNORECASE)), None)
+    if not lt_line or not ge_line:
+        return None
+    lt_thr = int(re.search(r"trước\s+năm\s+(\d{4})", lt_line, re.IGNORECASE).group(1))  # type: ignore[union-attr]
+    ge_thr = int(re.search(r"từ\s+năm\s+(\d{4})\s+trở\s+đi", ge_line, re.IGNORECASE).group(1))  # type: ignore[union-attr]
+    if lt_thr != ge_thr:
+        return None
+    target_line = lt_line if year < lt_thr else ge_line
+    hits = [opt for opt in pkg_options if opt.casefold() in target_line.casefold()]
+    if len(hits) == 1:
+        return hits[0], target_line
+    return None
+
+
+def _chamber_action(
+    snapshot: Snapshot,
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]] | None = None,
+) -> dict[str, Any] | None:
     if snapshot.get("alerts") or int(ctx.get("consecutive_failures") or 0) > 0:
         return None
     buttons = _visible_refs(snapshot, "button")
     combos = _visible_refs(snapshot, "combobox")
     memory = ctx.get("memory") or {}
+    if memory.get("_m2_force_llm"):
+        return None
     close = _click_unique(buttons, r"^cất lại:", "đóng cận cảnh đã đọc")
+    in_dossier = any(re.search(r"^cất lại:.*hồ sơ", str(b.get("name") or ""), re.IGNORECASE) for b in buttons)
+    in_rules = any(re.search(r"^cất lại:.*quy chế", str(b.get("name") or ""), re.IGNORECASE) for b in buttons)
     if not memory.get("_m2_dossier_seen"):
-        return close or _click_unique(buttons, r"hồ sơ", "mở hồ sơ ấn bản")
+        if close:
+            return close if in_rules else None
+        return _click_unique(buttons, r"hồ sơ", "mở hồ sơ ấn bản")
+    if in_dossier:
+        return close
     if not memory.get("_m2_rules_seen"):
-        return close or _click_unique(buttons, r"quy chế", "mở bảng quy chế bảo quản")
+        if close:
+            return None
+        return _click_unique(buttons, r"quy chế", "mở bảng quy chế bảo quản")
+    if in_rules:
+        return close
     if not combos:
-        return close or _click_unique(buttons, r"trạm điều khiển", "mở trạm điều khiển tủ kính")
+        if close:
+            return None
+        return _click_unique(buttons, r"trạm điều khiển", "mở trạm điều khiển tủ kính")
     form_vals = ctx.get("form_values") or {}
+    dossier = str(memory.get("_m2_dossier_text") or "")
+    rules = str(memory.get("_m2_rules_text") or "")
+
+    # Bước chọn bao gói: Tầng 1 khớp quy chế ngưỡng động ($0) -> Tầng 2 call_decision ($0.0001) -> Tầng 3 LLM
+    if not form_vals.get("package"):
+        pkg_sel = next((c for c in combos if re.search(r"bao gói|phương thức", str(c.get("name") or ""), re.IGNORECASE)), None)
+        if pkg_sel is None and len(combos) == 1:
+            pkg_sel = combos[0]
+        if pkg_sel:
+            opts = [str(o) for o in (pkg_sel.get("options") or []) if o and not str(o).strip().startswith("—")]
+            chosen_pkg = ""
+            rule_line = ""
+            dyn = _match_m2_rule_dynamic(dossier, rules, opts)
+            if dyn is not None:
+                chosen_pkg, rule_line = dyn
+            elif llm_tools and "call_decision" in llm_tools and dossier and rules and opts:
+                choices = {f"OPT_{i}": opt for i, opt in enumerate(opts, start=1)}
+                dec = llm_tools["call_decision"](
+                    prompt_text=f"Hồ sơ ấn bản:\n{dossier}\n\nBảng quy chế:\n{rules}",
+                    choices=choices,
+                    instructions="Đối chiếu Hồ sơ ấn bản với Bảng quy chế của phiên này và chọn đúng 1 phương thức bao gói hợp lệ (tránh phương án bị cấm).",
+                )
+                pick_key = str((dec or {}).get("choice") or "").strip()
+                if pick_key in choices:
+                    chosen_pkg = choices[pick_key]
+                    rule_line = next((ln for ln in rules.splitlines() if chosen_pkg.casefold() in ln.casefold()), "")
+            if chosen_pkg:
+                if isinstance(memory, dict) and rule_line:
+                    memory["_m2_planned_cabinet"] = rule_line
+                return {
+                    "type": "select_ref", "ref": pkg_sel["ref"], "name": pkg_sel.get("name", ""),
+                    "role": "combobox", "region": pkg_sel.get("region", ""),
+                    "value": chosen_pkg, "field": "package", "reason": "chọn bao gói theo quy chế phiên hiện tại",
+                }
+        return None
+
+    # Bước chọn ngăn tủ: khớp trực tiếp trên dòng quy chế đã chọn ($0) -> call_decision ($0.0001) -> LLM
+    if form_vals.get("package") and not form_vals.get("cabinet"):
+        planned = str(memory.get("_m2_planned_cabinet") or "").casefold()
+        cab_sel = next((c for c in combos if re.search(r"ngăn tủ|tủ khí áp|ngăn", str(c.get("name") or ""), re.IGNORECASE)), None)
+        if cab_sel is None and len(combos) >= 2:
+            cab_sel = combos[-1]
+        if cab_sel:
+            opts = [str(o) for o in (cab_sel.get("options") or []) if o and not str(o).strip().startswith("—")]
+            hits = [o for o in opts if planned and o.casefold() in planned]
+            chosen_cab = hits[0] if len(hits) == 1 else ""
+            if not chosen_cab and llm_tools and "call_decision" in llm_tools and dossier and rules and opts:
+                choices = {f"CAB_{i}": opt for i, opt in enumerate(opts, start=1)}
+                dec = llm_tools["call_decision"](
+                    prompt_text=f"Hồ sơ ấn bản:\n{dossier}\n\nBảng quy chế:\n{rules}\n\nBao gói đã chọn: {form_vals.get('package')}",
+                    choices=choices,
+                    instructions="Chọn đúng 1 ngăn tủ khí áp tương ứng với Hồ sơ và Bảng quy chế.",
+                )
+                pick_key = str((dec or {}).get("choice") or "").strip()
+                if pick_key in choices:
+                    chosen_cab = choices[pick_key]
+            if chosen_cab:
+                return {
+                    "type": "select_ref", "ref": cab_sel["ref"], "name": cab_sel.get("name", ""),
+                    "role": "combobox", "region": cab_sel.get("region", ""),
+                    "value": chosen_cab, "field": "cabinet", "reason": "chọn ngăn tủ khớp quy chế đã đối chiếu",
+                }
+        return None
     if form_vals.get("package") and form_vals.get("cabinet") and not memory.get("_m2_confirmed"):
         activate_btns = [
             b for b in buttons
@@ -139,7 +247,9 @@ def _cashier_action(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | No
     amt = fact_value(memory, "amount")
     stamp = fact_value(memory, "artifact_stamp")
     if not recv or not amt:
-        return close or _click_unique(buttons, r"khay ví", "mở khay ví đọc tài khoản và mức cọc")
+        if close:
+            return None
+        return _click_unique(buttons, r"khay ví", "mở khay ví đọc tài khoản và mức cọc")
     if any(re.search(r"^cất lại:.*khay ví", str(b.get("name") or ""), re.IGNORECASE) for b in buttons):
         return close
     decision = ctx.get("last_submit_decision")
@@ -157,7 +267,9 @@ def _cashier_action(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | No
     if decision == "ABORT_ERROR":
         return None
     if not combos and not boxes:
-        return close or _click_unique(buttons, r"máy thu ngân", "mở máy thu ngân đặt cọc")
+        if close:
+            return None
+        return _click_unique(buttons, r"máy thu ngân", "mở máy thu ngân đặt cọc")
     if not stamp:
         return None
     form_vals = ctx.get("form_values") or {}
@@ -250,7 +362,9 @@ def _shelf_action(snapshot: Snapshot, ctx: StepContext, user_text: str, visual: 
             if log and snapshot.get("alerts") and re.search(
                 r"mở\s+(?:chốt|kh[oó]a)", str(log[-1].get("name") or ""), re.IGNORECASE
             ):
-                # Không tự bỏ cuộc (done) khi khóa từ chối; nhường LLM đọc lại manh mối / thử cuốn khác.
+                # Xóa ứng viên sai và nhường LLM đọc lại manh mối / thử cuốn khác.
+                if isinstance(memory, dict):
+                    memory.pop("_shelf_candidate", None)
                 return None
             return {"type": "set_lock_wheels", "code": digit + stamp[-2:], "reason": "dùng số ngăn kệ và mã trên gáy"}
         return close or click(r"(?:hộp\s+kh(?:óa|oá|oa)|kh(?:óa|oá|oa)\s+đồng|hộp\s+thẻ)", "mở hộp khóa để nhập tổ hợp đã đọc")
@@ -303,7 +417,7 @@ def run_agent_step(
     elif context_id == "muc_luc":
         fast_action = _shelf_action(snapshot, ctx, user_text, bool(route.get("use_visual_decision")))
     elif context_id == "khi_ap":
-        fast_action = _chamber_action(snapshot, ctx)
+        fast_action = _chamber_action(snapshot, ctx, llm_tools)
     elif context_id == "thu_ngan":
         fast_action = _cashier_action(snapshot, ctx)
     if fast_action is not None:
@@ -331,4 +445,10 @@ def run_agent_step(
             send_image=send_img,
         )
         parsed = retry_resp.get("parsed") if isinstance(retry_resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    if isinstance(parsed, Mapping):
+        if context_id == "khi_ap" and parsed.get("type") == "select_ref":
+            mem = ctx.get("memory")
+            if isinstance(mem, dict) and parsed.get("reason"):
+                mem["_m2_planned_cabinet"] = str(parsed.get("reason"))
+        return dict(parsed)
+    return None
