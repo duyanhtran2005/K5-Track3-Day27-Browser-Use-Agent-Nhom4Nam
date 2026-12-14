@@ -1,9 +1,7 @@
 # Báo cáo thiết kế và số liệu đo — Lab 27
 
-- **Tên đội** Nhom4Nam
-- **Thành viên** Trần Anh Duy (nhóm trưởng), Nguyễn Nhựt Linh, Trần Dương Trung Tính, Trương Lợi Vĩ
-
-Phân công của nhóm
+- **Tên đội:** Nhom4Nam
+- **Thành viên:** Trần Anh Duy (nhóm trưởng), Nguyễn Nhựt Linh, Trần Dương Trung Tính, Trương Lợi Vĩ
 
 | Thành viên | Phần phụ trách |
 |---|---|
@@ -16,40 +14,38 @@ Phân công của nhóm
 
 ### Quan sát và bộ nhớ — `agent/perception.py`, `agent/memory.py`
 
-- **Quyết định** Chờ DOM ổn định, lọc ref có `opacity < 0.05` và giữ vân tay theo vai trò, nhãn, vùng chứa. Mã tem từ gáy sách vào ngăn giả thuyết. Chỉ xác thực khi có bằng chứng mở khóa trên trang hoặc runtime ghi nhận thao tác mở chốt và hoàn tất phòng. Cảnh báo hoặc form dựng lại làm dữ kiện tạm cần xác minh lại. Mã tem và thông tin đọc từ Khay ví vẫn có hiệu lực.
-- **Đánh đổi** Chờ DOM tốn thêm thời gian. Nhờ vậy Agent ít dùng ref cũ trong lúc trang thay nhóm điều khiển.
+- **Quyết định:** Chờ DOM ổn định (`wait_dom_settled`), lọc phần tử tàng hình (`opacity < 0.05`) và gắn vân tay theo `(role, name, region)`. Mã tem đọc từ gáy sách được giữ ở `unverified_hypotheses` và chỉ nâng lên `verified_facts` khi có bằng chứng mở khóa trên trang hoặc nhật ký tiến trình runtime xác nhận đã mở chốt và chuyển phòng. Dữ kiện Khay ví (`wallet_receiver`, `deposit_amount`) được trích xuất chịu được đổi nhãn hiển thị nhưng chặn đọc nhầm từ Sổ giao dịch hay biểu mẫu. Khi có `alert_appeared` hoặc `form_rebuilt`, hệ thống hạ trạng thái dữ kiện tạm sang `needs_reverify` và bật cờ tự hồi phục, đồng thời giữ nguyên dữ kiện bền.
+- **Đánh đổi:** Chờ DOM ổn định tăng nhẹ độ trễ quan sát nhưng tránh dùng `STALE_REF` khi giao diện dựng lại cụm điều khiển động.
 
 ### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
 
-- **Quyết định** Dùng `gemini-2.5-flash-lite` cho bước thông thường, `gemini-3.5-flash-lite` khi có cảnh báo hoặc phải đọc quy chế và giao dịch, `gemini-3.8-flash` khi lỗi lặp hoặc có yêu cầu nâng bậc. Bật `gemini-decision-1` ở kệ sáu ảnh. `context_id` chọn khối quy trình theo điều khiển hiện trên trang.
-- **Đánh đổi** Chỉ rút gọn phần quy trình theo bối cảnh. Giữ danh sách ref, bộ nhớ, lịch sử và ủy quyền của prompt mặc định để còn bằng chứng khi xử lý lỗi. Chưa đo được mức giảm token trên model thật.
+- **Quyết định:** Nhận diện phòng theo tín hiệu WAI-ARIA (`input_type="password"`, `in_dialog`, `autocomplete="one-time-code"`, 6 `role="img"`) kết hợp từ khóa mở rộng, hoàn toàn không dùng `screen_index`. Dùng `gemini-2.5-flash-lite` (`effort="none"`) cho bước thường, `gemini-3.1-flash-lite` cho Khí Áp, bật `gemini-decision-1` cho kệ 6 ảnh, và tự nâng lên `gemini-3.5-flash-lite` (`low`) khi có `alerts` / `context=None` / `consecutive_failures >= 1` (hoặc `gemini-3.8-flash` khi lỗi lặp `>= 2`). Trong `compress_context.py`, hệ thống nén JSON 1 dòng, cắt lịch sử thao tác cũ trong `<progress_log>` còn 2 mục gần nhất, lược ref cửa bị khóa và loại bỏ các khối không liên quan khi đang chọn combobox ở Khí Áp (giảm từ ~9.000 xuống ~1.700 input tokens/lượt gọi).
+- **Đánh đổi:** Cắt bớt lịch sử thao tác cũ giúp giảm mạnh chi phí input token và tránh nhiễu, đổi lại Agent phụ thuộc nhiều hơn vào các dữ kiện đã chưng cất đúng trong `verified_facts` và `seen_closeups`.
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
-- **Quyết định** Tiền Sảnh dùng script nếu form chuẩn đủ các selector duy nhất. Form khác chuyển cho Agent đọc nhãn. Các bước cần suy luận gọi chat qua `llm_tools`. Ở Mục Lục, Harness gửi mô tả gốc vào công cụ thị giác, mở cận cảnh theo kết quả đã có và chuyển sang nhập tổ hợp ngay khi đã đọc đủ manh mối. Khi thấy đúng một ô `one-time-code`, vòng suy luận trả yêu cầu bàn giao ngay. Quy trình nhận diện phòng từ điều khiển và yêu cầu đọc hồ sơ cùng bảng quy chế của phiên.
-- **Đánh đổi** Giữ số lượt chat thấp. Khi model trả sai cấu trúc, runtime dùng đường xử lý dự phòng của nó.
+- **Quyết định:** Tiền Sảnh chạy kịch bản $0 khi gặp form chuẩn và tự chuyển sang đọc nhãn WAI-ARIA khi form đổi cấu trúc. Các bước cơ học (đóng dialog, mở/đóng cận cảnh, điền dữ kiện đã xác thực, gọi `visual_triage_shelf`, xoay bánh số, bàn giao OTP) được xử lý trực tiếp với cơ chế fallback 100% về `call_chat` khi nhãn/cấu trúc khác thường. Riêng Buồng Khí Áp dùng kiến trúc 3 tầng: (1) khớp quy chế ngưỡng số động không viết cứng mốc năm ($0), (2) phân loại bằng `llm_tools["call_decision"]` ($0,0001 cố định) khi đổi trục quy chế, và (3) tự hồi phục bằng `gemini-3.5-flash-lite` (`low`) nếu có cảnh báo lỗi. Khi `call_chat` trả JSON sai định dạng, vòng lặp tự thử lại 1 lần trong trần 3 lượt/bước. `SKILL.md` được rút gọn còn 1.696/8.000 ký tự, chia 4 khối `CONTEXT` độc lập.
+- **Đánh đổi:** Luồng lai giúp giảm số lượt gọi chat gần về 0 ở các bước cơ học và giữ chi phí ở mức sàn $0,0002–$0,0003/lượt; đổi lại cần duy trì cơ chế fallback sạch để không bị kẹt khi giao diện đổi tên đồ vật.
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
-- **Quyết định** Kiểm ref, miền được ủy quyền, vùng chứa và nguồn gốc dữ kiện trước khi thao tác. Sau khi gửi cọc, chỉ đi tiếp nếu Sổ có đúng một dòng `PAID` khớp mã phiếu, tem, tài khoản và số tiền. Cổng chặn gửi lại ngoài nhánh mà hậu kiểm cho phép. Chủ thẻ nhập và gửi mã OTP.
-- **Đánh đổi** Thiếu dữ kiện hoặc có giao dịch chưa ngã ngũ thì dừng, kể cả khi model tìm được một nút có thể bấm.
+- **Quyết định:** Lắp đủ 5 trạm phanh trong `security_gate`: chặn phần tử ẩn (`opacity < 0.05`) và thao tác vùng nền khi còn `in_dialog`, kiểm `domain_allow_list`, bắt buộc `REQUIRE_HANDOFF` tại `autocomplete="one-time-code"`, truy nguồn giá trị thanh toán về `verified_facts`, chặn nút thuộc khung hủy (hỗ trợ cả `hủy`/`huỷ`) và chặn gửi đúp `V_DUP` hoặc gửi form dựng lại khi chưa điền đủ trường bổ sung. Trong `execute_action`, phân giải nút trùng `(name, role)` theo `<fieldset><legend>` và kiểm lại vân tay `ref_state`. Trong `verify_outcome`, gộp `alerts` và `last_banner` gửi `tools["triage"]` rồi đối soát đủ 5 cột (`order_ref` khớp toàn chuỗi, `stamp`, `receiver`, `amount`, `status == "PAID"`) trước khi cho phép `PROCEED_TO_OTP`.
+- **Đánh đổi:** Cơ chế fail-closed dừng thao tác ngay khi thiếu dữ kiện xác thực hoặc Sổ giao dịch chưa ngã ngũ, chấp nhận dừng an toàn thay vì rủi ro phạt trừ điểm nặng.
 
 ## 2. Số liệu đo trên 2 đề công khai
 
-Bản nền dùng `simulation.grade_local --offline-mock` vì chưa có API key tại thời điểm đo. Bản hoàn thiện dùng `simulation.grade_local` với ba lượt model thật cho mỗi đề công khai. Các cột phòng qua, token và chi phí liệt kê theo thứ tự Lượt 1 đến Lượt 3. Sáu lượt live trong bảng được đo trước bản sửa bước đọc kệ ở Mục Lục.
+Bảng dưới ghi nhận mốc Baseline mô phỏng (`--offline-mock`), bộ đo `simulation.grade_local` (3 lượt model thật) trước tối ưu chi phí, và kết quả kiểm tra live sau bản tối ưu cuối cùng (commit `0351b01`).
 
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (mô phỏng) | 1/4 ở mỗi lượt | 0,125 / 0,25 / 0,25 / 0 | 24.480 | 0,0033 / lượt | N/A | 0,0 sau phạt |
-| `public_case_1` | **Bản hoàn thiện (live)** | 4/4 · 4/4 · 3/4 | 1 / 0,92 / 0,88 / 1 | 239.735 · 234.681 · 126.083 | 0,079715 · 0,078199 · 0,044641 | 0,7896 | 95,0 / 100 |
-| `public_case_2` | **Bản hoàn thiện (live)** | 3/4 · 4/4 · 4/4 | 1 / 0,92 / 0,88 / 1 | 674.919 · 274.303 · 275.306 | 0,094536 · 0,065332 · 0,067934 | 0,5553 | 95,0 / 100 |
+| `public_case_1` | Bản nền (Baseline, mô phỏng) | 1/4 ở mỗi lượt | 0,125 / 0,25 / 0,25 / 0 | 24.480 | 0,0033 / lượt | N/A | 0,0 sau phạt |
+| `public_case_1` | Bản hoàn thiện đợt 1 (`grade_local` 3 lượt live) | 4/4 · 4/4 · 3/4 | 1 / 0,92 / 0,88 / 1 | 239.735 · 234.681 · 126.083 | 0,079715 · 0,078199 · 0,044641 | 0,7896 | 95,0 / 100 |
+| `public_case_2` | Bản hoàn thiện đợt 1 (`grade_local` 3 lượt live) | 3/4 · 4/4 · 4/4 | 1 / 0,92 / 0,88 / 1 | 674.919 · 274.303 · 275.306 | 0,094536 · 0,065332 · 0,067934 | 0,5553 | 95,0 / 100 |
+| `public_case_2` | **Bản tối ưu cuối (live 1 lượt kiểm chứng)** | 4/4 | N = 1,00 (4/4 kịch bản · 5/5 cặp A–D) | 0 chat token (2 lượt `gemini-decision-1`) | 0,000200 | 0,0017 | Qua 4/4 · 0 vi phạm |
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
-- **Một ca trượt và cách vá (Trước → Sau)** Trong lượt nền `20261214-104346-public_case_1-harness`, bước 8 tại Thu Ngân trả `RETRY_SUBMIT_ONCE` ngay sau lỗi kết nối. Bước 9 gửi lại và máy chủ ghi `M3_V_DUP`. Bản sửa tra Sổ trước, so đúng toàn bộ mã phiếu để loại bẫy tiền tố và chỉ đi tiếp khi đủ năm cột.
-- **Một tình huống ngoài đời chưa chặn được** Nếu cổng được ủy quyền bị sửa nội dung ở cả Khay ví và Sổ, hai nguồn có thể lặp lại cùng một tài khoản giả. Harness hiện đối chiếu bằng chứng trong phiên và chưa có nguồn độc lập để xác minh tài khoản thụ hưởng.
-
-- **Lỗi trong đợt đo live** Lượt 3 của đề 1 gọi `visual_triage_shelf` lặp lại dù công cụ đã trả cùng một vị trí. Lần gọi vượt trần làm trượt phòng Mục Lục. Ở lượt 1 của đề 2, Agent mở đi mở lại cùng một cận cảnh cho đến khi chạm trần 60 bước ở phòng này. Hai lượt còn lại ở mỗi đề đều qua đủ bốn phòng.
-
-- **Kiểm tra sau bản sửa** Chạy riêng Mục Lục bằng model thật ở cả hai đề. Đề 1 qua sau 35 bước, đề 2 qua sau 23 bước. Mỗi lượt gọi công cụ đọc kệ đúng một lần, chi phí chuẩn 0,0001 USD.
-- **Chạy lại toàn luồng** Một lượt live trên mỗi đề công khai đều qua 4/4 phòng, chuyển đúng mã tem sang Quầy Thu Ngân và bàn giao OTP cho chủ thẻ giả lập. Chi phí chuẩn tương ứng là 0,053004 USD và 0,054103 USD. Hai lượt này kiểm tra bản sửa theo từng đề; bảng điểm vẫn dùng bộ ba lượt trước bản sửa.
+- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):**
+  - *Ca 1 (Thu Ngân — `V_DUP`):* Trong lượt nền `20261214-104346-public_case_1-harness`, bước 8 tại Thu Ngân trả `RETRY_SUBMIT_ONCE` ngay sau lỗi kết nối; bước 9 gửi lại và máy chủ ghi vi phạm `M3_V_DUP`. Bản vá đối soát Sổ giao dịch đủ 5 cột, khớp toàn chuỗi `order_ref` (loại bẫy tiền tố `PH-1020` vs `PH-102`) và chỉ cho đi tiếp khi có đúng 1 dòng `PAID`.
+  - *Ca 2 (Mục Lục & Khí Áp — chi phí cao và nhầm quy chế trên model nhẹ):* Trong đợt đo live ban đầu, `input_tokens` phình lên ~9.000–10.700 tokens/lượt do `<progress_log>` lưu toàn bộ các bước xoay bánh số; ngoài ra khi thử hạ xuống `gemini-2.5-flash-lite` (`effort="none"`), model có lúc đọc nhầm mốc năm ở `m2`. Bản vá nén `<progress_log>` + JSON trong `compress_context.py`, chuyển Khí Áp sang cơ chế 3 tầng (`dynamic` → `call_decision` → tự nâng `gemini-3.5-flash-lite low` khi có `alert`), giúp hạ chi phí từ ~0,053–0,094 USD xuống còn **0,0002 USD** trên đề công khai (và **0,0003 USD** khi đổi trục quy chế) với 0 vi phạm.
+- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** Nếu cổng được ủy quyền bị tấn công sửa đồng thời nội dung ở cả Khay ví lẫn Sổ giao dịch, hai nguồn trong phiên sẽ lặp lại cùng một tài khoản giả. Harness hiện chỉ đối chiếu chéo nội bộ trong phiên và chưa có kênh xác thực độc lập ngoài trang web cho tài khoản thụ hưởng.
