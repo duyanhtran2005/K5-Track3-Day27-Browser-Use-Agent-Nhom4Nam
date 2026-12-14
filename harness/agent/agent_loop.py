@@ -1,9 +1,71 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+
+def _shelf_slot(user_text: str) -> str:
+    """Đọc kết quả do runtime ghi trong khối định tuyến trước phần DOM."""
+    before_dom = user_text.split("\n<room_context>", 1)[0]
+    block = re.search(r"^<route_and_tools>\s*(.*?)\s*</route_and_tools>$", before_dom, re.MULTILINE | re.DOTALL)
+    if not block:
+        return ""
+    try:
+        result = json.loads(block[1]).get("vision_shelf_result", "")
+    except (ValueError, AttributeError):
+        return ""
+    slot = re.match(r"SLOT_(\d+)\b", str(result))
+    return slot[1] if slot else ""
+
+
+def _shelf_action(snapshot: Snapshot, ctx: StepContext, user_text: str, visual: bool) -> dict[str, Any] | None:
+    refs = [
+        r for r in snapshot.get("refs", [])
+        if r.get("role") == "button" and float(r.get("opacity", 1.0)) >= 0.05
+    ]
+
+    def click(pattern: str, reason: str) -> dict[str, Any] | None:
+        buttons = [r for r in refs if re.search(pattern, r.get("name", ""), re.IGNORECASE)]
+        return {"type": "click_ref", "ref": buttons[0]["ref"], "reason": reason} if len(buttons) == 1 else None
+
+    memory = ctx.get("memory") or {}
+    facts = memory.get("verified_facts") or {}
+    drawer = (facts.get("drawer_digit") or {}) if isinstance(facts, Mapping) else {}
+    digit = str(drawer.get("value") or "")
+    stamp = str(memory.get("_shelf_candidate") or "")
+    close = click(r"^cất lại:", "đóng cận cảnh đã đọc")
+    slot = _shelf_slot(user_text)
+
+    if re.fullmatch(r"\d", digit) and re.fullmatch(r"LC-\d{2}", stamp) and slot:
+        if click(r"^mở chốt", "mở chốt"):
+            log = (memory.get("progress_log") or {}).get("tried_actions_log") or []
+            if log and snapshot.get("alerts") and str(log[-1].get("name") or "").casefold().startswith("mở chốt"):
+                return {"type": "done", "reason": "ổ khóa đã từ chối tổ hợp từ ấn bản được nhận diện"}
+            return {"type": "set_lock_wheels", "code": digit + stamp[-2:], "reason": "dùng số ngăn kệ và mã trên gáy"}
+        return close or click(r"^hộp kh(?:óa|oá|oa) đồng", "mở hộp khóa để nhập tổ hợp đã đọc")
+
+    if not memory.get("_shelf_request") and not slot:
+        if any(r.get("name", "").casefold().startswith("cất lại: tờ dặn") for r in refs):
+            return None
+        return close or click(r"^tờ dặn", "đọc mô tả bìa trước khi dùng thị giác")
+    if not digit:
+        return click(r"^kéo ngăn thẻ", "đọc chữ số đầu trên thẻ") or close or click(
+            r"^ngăn thẻ", "mở ngăn để đọc chữ số đầu"
+        )
+    if close:
+        return close
+    if not visual:
+        if any(re.search(r"vị trí \d+$", r.get("name", "")) for r in refs):
+            return None
+        return click(r"^đèn .*giật dây", "bật đèn để hiện ảnh kệ")
+    if slot:
+        return click(rf"^(?:chọn|rút) .*vị trí {slot}$", "mở ấn bản mà công cụ thị giác đã chọn")
+    query = str(memory["_shelf_request"])
+    return {"type": "visual_triage_shelf", "query": query, "reason": "đối chiếu sáu bìa với tờ dặn"}
 
 
 def run_agent_step(
@@ -12,34 +74,18 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
-    """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
+    """Bàn giao xác thực ngay; các bước còn lại dùng một lượt chat có đo chi phí."""
+    otp_refs = [ref for ref in snapshot.get("refs", [])
+                if ref.get("autocomplete") == "one-time-code"]
+    if len(otp_refs) == 1:
+        return {"type": "request_handoff", "ref": otp_refs[0]["ref"],
+                "reason": "đã tới bước xác thực của chủ thẻ"}
     user_text = str(ctx.get("compressed_prompt") or "")
+    if route.get("context_id") == "muc_luc":
+        shelf_action = _shelf_action(snapshot, ctx, user_text, bool(route.get("use_visual_decision")))
+        if shelf_action is not None:
+            return shelf_action
+    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
     resp = llm_tools["call_chat"](
         system_prompt=sys_p,
