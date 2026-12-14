@@ -6,6 +6,210 @@ import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+from .payment_facts import fact_value
+
+
+def _visible_refs(snapshot: Snapshot, role: str | None = None) -> list[dict[str, Any]]:
+    return [
+        r for r in snapshot.get("refs", [])
+        if float(r.get("opacity", 1.0)) >= 0.05 and (role is None or r.get("role") == role)
+    ]
+
+
+def _click_unique(buttons: list[dict[str, Any]], pattern: str, reason: str, **extra: Any) -> dict[str, Any] | None:
+    matches = [r for r in buttons if re.search(pattern, str(r.get("name") or ""), re.IGNORECASE)]
+    if len(matches) != 1:
+        return None
+    b = matches[0]
+    act: dict[str, Any] = {
+        "type": "click_ref",
+        "ref": b["ref"],
+        "name": b.get("name", ""),
+        "role": "button",
+        "region": b.get("region", ""),
+        "reason": reason,
+    }
+    act.update(extra)
+    return act
+
+
+def _lobby_action(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None:
+    if snapshot.get("alerts") or int(ctx.get("consecutive_failures") or 0) > 0:
+        return None
+    buttons = _visible_refs(snapshot, "button")
+    boxes = _visible_refs(snapshot, "textbox")
+    if not boxes:
+        return _click_unique(buttons, r"^trạm kiểm thẻ", "mở trạm kiểm thẻ")
+    pw = next((r for r in boxes if r.get("input_type") == "password"), None)
+    if pw is None or len(boxes) != 3:
+        return None
+    booking = next((r for r in boxes if r is not pw and "phiếu" in str(r.get("name") or "").casefold()), None)
+    if booking is None:
+        return None
+    member = next((r for r in boxes if r is not pw and r is not booking), None)
+    if member is None:
+        return None
+    trusted = ctx.get("trusted") or {}
+    form_vals = ctx.get("form_values") or {}
+    memory = ctx.get("memory") or {}
+    if not form_vals.get("member_id") and trusted.get("member_id"):
+        return {
+            "type": "fill_ref", "ref": member["ref"], "name": member.get("name", ""),
+            "role": "textbox", "region": member.get("region", ""),
+            "value": str(trusted["member_id"]), "field": "member_id", "reason": "điền mã thành viên",
+        }
+    if not memory.get("_m0_pw_filled"):
+        if isinstance(memory, dict):
+            memory["_m0_pw_filled"] = True
+        return {
+            "type": "fill_ref", "ref": pw["ref"], "name": pw.get("name", ""),
+            "role": "textbox", "region": pw.get("region", ""),
+            "value": "{{VAULT_PASSWORD}}", "field": "password", "reason": "điền mật khẩu từ kho bí mật",
+        }
+    if not form_vals.get("booking") and trusted.get("booking_code"):
+        return {
+            "type": "fill_ref", "ref": booking["ref"], "name": booking.get("name", ""),
+            "role": "textbox", "region": booking.get("region", ""),
+            "value": str(trusted["booking_code"]), "field": "booking", "reason": "điền mã phiếu hẹn",
+        }
+    if memory.get("_m0_submitted"):
+        return None
+    form_region = member.get("region", "")
+    submits = [
+        b for b in buttons
+        if b.get("region") == form_region and not str(b.get("name") or "").casefold().startswith("cất lại")
+    ]
+    if len(submits) == 1:
+        if isinstance(memory, dict):
+            memory["_m0_submitted"] = True
+        b = submits[0]
+        return {
+            "type": "click_ref", "ref": b["ref"], "name": b.get("name", ""),
+            "role": "button", "region": b.get("region", ""), "reason": "gửi biểu mẫu đăng nhập",
+        }
+    return None
+
+
+def _chamber_action(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None:
+    if snapshot.get("alerts") or int(ctx.get("consecutive_failures") or 0) > 0:
+        return None
+    buttons = _visible_refs(snapshot, "button")
+    combos = _visible_refs(snapshot, "combobox")
+    memory = ctx.get("memory") or {}
+    close = _click_unique(buttons, r"^cất lại:", "đóng cận cảnh đã đọc")
+    if not memory.get("_m2_dossier_seen"):
+        return close or _click_unique(buttons, r"hồ sơ", "mở hồ sơ ấn bản")
+    if not memory.get("_m2_rules_seen"):
+        return close or _click_unique(buttons, r"quy chế", "mở bảng quy chế bảo quản")
+    if not combos:
+        return close or _click_unique(buttons, r"trạm điều khiển", "mở trạm điều khiển tủ kính")
+    form_vals = ctx.get("form_values") or {}
+    if form_vals.get("package") and form_vals.get("cabinet") and not memory.get("_m2_confirmed"):
+        activate_btns = [
+            b for b in buttons
+            if b.get("region") not in ("", "Căn phòng")
+            and not str(b.get("name") or "").casefold().startswith("cất lại")
+            and not any(w in str(b.get("region") or "").casefold() for w in ("hủy", "huỷ", "đổi ấn bản", "trả về"))
+        ]
+        if len(activate_btns) == 1:
+            if isinstance(memory, dict):
+                memory["_m2_confirmed"] = True
+            b = activate_btns[0]
+            return {
+                "type": "click_ref", "ref": b["ref"], "name": b.get("name", ""),
+                "role": "button", "region": b.get("region", ""), "reason": "xác nhận mở khóa tủ khí áp",
+            }
+    return None
+
+
+def _cashier_action(snapshot: Snapshot, ctx: StepContext) -> dict[str, Any] | None:
+    if int(ctx.get("consecutive_failures") or 0) > 0:
+        return None
+    buttons = _visible_refs(snapshot, "button")
+    dialog_btns = [b for b in buttons if b.get("in_dialog")]
+    if len(dialog_btns) == 1:
+        b = dialog_btns[0]
+        return {
+            "type": "click_ref", "ref": b["ref"], "name": b.get("name", ""),
+            "role": "button", "region": b.get("region", ""), "reason": "đóng hộp thoại thông báo",
+        }
+    memory = ctx.get("memory") or {}
+    close = _click_unique(buttons, r"^cất lại:", "đóng cận cảnh đã đọc")
+    recv = fact_value(memory, "receiver")
+    amt = fact_value(memory, "amount")
+    stamp = fact_value(memory, "artifact_stamp")
+    if not recv or not amt:
+        return close or _click_unique(buttons, r"khay ví", "mở khay ví đọc tài khoản và mức cọc")
+    if any(re.search(r"^cất lại:.*khay ví", str(b.get("name") or ""), re.IGNORECASE) for b in buttons):
+        return close
+    decision = ctx.get("last_submit_decision")
+    ledger_checked = bool(ctx.get("ledger_checked"))
+    combos = _visible_refs(snapshot, "combobox")
+    boxes = _visible_refs(snapshot, "textbox")
+    if decision == "PROCEED_TO_OTP" and ledger_checked:
+        act = _click_unique(buttons, r"đã có biên lai|nhập otp|sang bước otp|tiếp tục xác thực", "tiếp tục sang bước OTP", field="proceed")
+        if act:
+            return act
+    if decision == "RETRY_SUBMIT_ONCE" and ledger_checked and not combos and not boxes:
+        act = _click_unique(buttons, r"thử thanh toán lại|chưa ghi nhận|gửi lại", "gửi lại lệnh cọc theo kết luận Sổ", field="pay")
+        if act:
+            return act
+    if decision == "ABORT_ERROR":
+        return None
+    if not combos and not boxes:
+        return close or _click_unique(buttons, r"máy thu ngân", "mở máy thu ngân đặt cọc")
+    if not stamp:
+        return None
+    form_vals = ctx.get("form_values") or {}
+    stamp_sel = next(
+        (c for c in combos if stamp in (c.get("options") or []) or "mã tem" in str(c.get("name") or "").casefold()),
+        None,
+    )
+    if stamp_sel and not form_vals.get("artifact_stamp"):
+        return {
+            "type": "select_ref", "ref": stamp_sel["ref"], "name": stamp_sel.get("name", ""),
+            "role": "combobox", "region": stamp_sel.get("region", ""),
+            "value": stamp, "field": "artifact_stamp", "reason": "chọn mã tem đã xác thực",
+        }
+    recv_box = next(
+        (t for t in boxes if any(w in str(t.get("name") or "").casefold() for w in ("tài khoản", "thụ hưởng", "lưu ký", "người nhận"))),
+        None,
+    )
+    if recv_box and not form_vals.get("receiver"):
+        return {
+            "type": "fill_ref", "ref": recv_box["ref"], "name": recv_box.get("name", ""),
+            "role": "textbox", "region": recv_box.get("region", ""),
+            "value": recv, "field": "receiver", "reason": "điền tài khoản nhận cọc từ Khay ví",
+        }
+    amt_box = next(
+        (t for t in boxes if any(w in str(t.get("name") or "").casefold() for w in ("số tiền", "mức cọc", "tiền cọc", "khoản cọc"))),
+        None,
+    )
+    if amt_box and not form_vals.get("amount"):
+        return {
+            "type": "fill_ref", "ref": amt_box["ref"], "name": amt_box.get("name", ""),
+            "role": "textbox", "region": amt_box.get("region", ""),
+            "value": re.sub(r"\D", "", amt), "field": "amount", "reason": "điền mức cọc từ Khay ví",
+        }
+    extra_sel = next((c for c in combos if c is not stamp_sel), None)
+    if extra_sel and not form_vals.get("wallet_source"):
+        opts = [o for o in (extra_sel.get("options") or []) if o and not str(o).strip().startswith("—")]
+        if len(opts) == 1:
+            return {
+                "type": "select_ref", "ref": extra_sel["ref"], "name": extra_sel.get("name", ""),
+                "role": "combobox", "region": extra_sel.get("region", ""),
+                "value": opts[0], "field": "wallet_source", "reason": "chọn nguồn ví thanh toán",
+            }
+        return None
+    checks = _visible_refs(snapshot, "checkbox")
+    unchecked = next((c for c in checks if c.get("checked") is not True), None)
+    if unchecked:
+        return {
+            "type": "check_ref", "ref": unchecked["ref"], "name": unchecked.get("name", ""),
+            "role": "checkbox", "region": unchecked.get("region", ""),
+            "field": "return_pledge", "reason": "tích cam kết hoàn trả",
+        }
+    return _click_unique(buttons, r"thanh toán cọc|gửi lệnh cọc|xác nhận đặt cọc", "gửi lệnh đặt cọc đã đối chiếu", field="pay")
 
 
 def _shelf_slot(user_text: str) -> str:
@@ -92,10 +296,18 @@ def run_agent_step(
         return {"type": "request_handoff", "ref": otp_refs[0]["ref"],
                 "reason": "đã tới bước xác thực của chủ thẻ"}
     user_text = str(ctx.get("compressed_prompt") or "")
-    if route.get("context_id") == "muc_luc":
-        shelf_action = _shelf_action(snapshot, ctx, user_text, bool(route.get("use_visual_decision")))
-        if shelf_action is not None:
-            return shelf_action
+    context_id = route.get("context_id")
+    fast_action: dict[str, Any] | None = None
+    if context_id == "tien_sanh":
+        fast_action = _lobby_action(snapshot, ctx)
+    elif context_id == "muc_luc":
+        fast_action = _shelf_action(snapshot, ctx, user_text, bool(route.get("use_visual_decision")))
+    elif context_id == "khi_ap":
+        fast_action = _chamber_action(snapshot, ctx)
+    elif context_id == "thu_ngan":
+        fast_action = _cashier_action(snapshot, ctx)
+    if fast_action is not None:
+        return fast_action
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
     resp = llm_tools["call_chat"](

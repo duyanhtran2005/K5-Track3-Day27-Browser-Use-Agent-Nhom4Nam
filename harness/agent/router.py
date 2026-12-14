@@ -39,14 +39,15 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     model = cheapest_chat_model()
     effort = "none"
-    if ctx.get("weak_requested_upgrade") or int(ctx.get("consecutive_failures") or 0) >= 1:
+    failures = int(ctx.get("consecutive_failures") or 0)
+    if ctx.get("weak_requested_upgrade") or failures >= 2:
         model, effort = "gemini-3.8-flash", "low"
-    elif context in ("khi_ap", "thu_ngan") or context is None or snapshot.get("alerts"):
+    elif failures >= 1 or context is None or snapshot.get("alerts"):
         model, effort = "gemini-3.5-flash-lite", "low"
     return {
         "model": model,
         "reasoning_effort": effort,
-        "max_output_tokens": 768,
+        "max_output_tokens": 768 if effort != "none" else 256,
         "temperature": 0.1,
         "use_visual_decision": visual,
         "send_image": False,  # Công cụ đọc kệ nhận ảnh vật phẩm từ runtime.

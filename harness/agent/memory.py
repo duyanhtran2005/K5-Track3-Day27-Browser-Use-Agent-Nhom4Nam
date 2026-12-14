@@ -134,10 +134,11 @@ def update_memory(
                 _put_verified(memory, "wallet_receiver", tk_match[1].strip(), durability="durable",
                               channel="dom_text", step=step, exact_text=tk_match[0])
 
+    has_closeup_close = any(str(r.get("name", "")).casefold().startswith("cất lại:") for r in refs)
     is_slip_view = any(
         re.search(r"^cất lại:\s*(?:tờ dặn|phiếu dặn|giấy nhắn|lời dặn|yêu cầu)", str(r.get("name", "")), re.IGNORECASE)
         for r in refs
-    ) or "bác thủ thư" in text.casefold()
+    ) or (has_closeup_close and "— bác thủ thư" in text.casefold())
     if is_slip_view:
         note = re.search(r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp|chọn giúp|đề nghị)[^\n]*:\s*\n+\s*([^\n]+)", text, re.IGNORECASE)
         if note:
@@ -173,6 +174,11 @@ def update_memory(
             ):
                 _put_verified(memory, "selected_stamp", memory.pop("_shelf_candidate"),
                               durability="durable", channel="runtime_progress", step=step)
+
+    if any(re.search(r"^cất lại:.*hồ sơ", str(r.get("name", "")), re.IGNORECASE) for r in refs):
+        memory["_m2_dossier_seen"] = True
+    if any(re.search(r"^cất lại:.*quy chế", str(r.get("name", "")), re.IGNORECASE) for r in refs):
+        memory["_m2_rules_seen"] = True
 
     if events["alert_appeared"] or events["form_rebuilt"] or (
         alerts and any(r.get("aria_invalid") for r in refs)
